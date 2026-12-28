@@ -71,6 +71,16 @@
             </intent-filter>
         </activity>
 
+        <!-- 车载蓝牙 / 方向盘媒体按键：下=切歌(下一首)，上=上一首 -->
+        <receiver
+            android:name=".MediaButtonReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
         <!-- 开机自启动接收器:设备启动完成后自动进入 KTV 主界面 -->
         <receiver
             android:name=".BootReceiver"

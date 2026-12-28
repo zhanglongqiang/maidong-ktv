@@ -15,6 +15,10 @@ class KtvStore {
     @JvmField var autoNext = true
     @JvmField var originalVocal = false
     @JvmField var vocalChannelMode = "自动"
+    @JvmField var bluetoothMediaKeys = true
+    @JvmField var bluetoothDpadSongSwitch = false
+    /** 开启后每次切歌自动打乱待唱列表，实现随机切歌。 */
+    @JvmField var shufflePlayEnabled = false
     @JvmField var musicVolume = 70
     @JvmField var micVolume = 70
     @JvmField var tone = 0
@@ -70,6 +74,9 @@ class KtvStore {
             autoNext = root.optBoolean("autoNext", true)
             originalVocal = root.optBoolean("originalVocal", false)
             vocalChannelMode = root.optString("vocalChannelMode", "自动")
+            bluetoothMediaKeys = root.optBoolean("bluetoothMediaKeys", true)
+            bluetoothDpadSongSwitch = root.optBoolean("bluetoothDpadSongSwitch", false)
+            shufflePlayEnabled = root.optBoolean("shufflePlayEnabled", false)
             musicVolume = root.optInt("musicVolume", 70)
             micVolume = root.optInt("micVolume", 70)
             tone = root.optInt("tone", 0)
@@ -139,6 +146,9 @@ class KtvStore {
                 put("autoNext", autoNext)
                 put("originalVocal", originalVocal)
                 put("vocalChannelMode", vocalChannelMode)
+                put("bluetoothMediaKeys", bluetoothMediaKeys)
+                put("bluetoothDpadSongSwitch", bluetoothDpadSongSwitch)
+                put("shufflePlayEnabled", shufflePlayEnabled)
                 put("musicVolume", musicVolume)
                 put("micVolume", micVolume)
                 put("tone", tone)

@@ -14,7 +14,9 @@ android {
         versionCode 2
         versionName "1.1.0"
         def manifestUrl = project.findProperty("GITEE_DATABASE_MANIFEST_URL") ?: ""
+        def mirrorManifestUrl = project.findProperty("GITHUB_DATABASE_MANIFEST_URL") ?: ""
         buildConfigField "String", "GITEE_DATABASE_MANIFEST_URL", "\"${manifestUrl}\""
+        buildConfigField "String", "GITHUB_DATABASE_MANIFEST_URL", "\"${mirrorManifestUrl}\""
 
     }
 

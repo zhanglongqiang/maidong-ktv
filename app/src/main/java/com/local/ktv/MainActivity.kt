@@ -20,6 +20,7 @@ import android.media.MediaPlayer.OnCompletionListener
 import android.media.MediaPlayer.OnPreparedListener
 import android.media.MediaPlayer.TrackInfo
 import android.media.MediaRecorder
+import android.media.session.MediaSession
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -76,8 +77,6 @@ import com.local.ktv.player.PlayerControllerView
 import com.local.ktv.player.PlayerControllerView.OnControlListener
 import com.local.ktv.player.KtvPlaybackEngine
 import com.local.ktv.player.KtvVideoView
-import com.local.ktv.player.VocalSwitchHelper
-import com.local.ktv.player.VocalSwitchHelper.switchVocal
 import tv.danmaku.ijk.media.player.IjkMediaPlayer
 import org.json.JSONArray
 import org.json.JSONObject
@@ -126,7 +125,7 @@ import kotlin.math.min
 import kotlin.plus
 import kotlin.toString
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), MediaButtonDispatcher.CommandListener {
     private val main = Handler(Looper.getMainLooper())
     private val keyboardSearchRunnable = Runnable { performSearch() }
     private val io: ExecutorService = Executors.newFixedThreadPool(4)
@@ -275,6 +274,44 @@ class MainActivity : AppCompatActivity() {
     /** 用户在大曲库打开前进入了曲库页面，打开完成后需要重放该次查询。 */
     private var catalogRefreshPending = false
 
+    // ===== 启动初始化失败后的兜底：倒计时超时自动进入首页 =====
+    private var startupFinished = false
+    private var startupFallbackPending = false
+    private var startupFailureMessage = ""
+    private var startupFallbackSecondsLeft = 0
+    private var lastStartupActivityAt = 0L
+    private val startupFallbackTick = object : Runnable {
+        override fun run() {
+            if (!startupFallbackPending) return
+            if (startupFallbackSecondsLeft <= 0) {
+                enterHomeAfterStartupFailure("超时自动进入")
+                return
+            }
+            showDatabaseLoading(
+                true,
+                "$startupFailureMessage\n${startupFallbackSecondsLeft} 秒后自动进入首页（按确认键立即进入）",
+                null,
+            )
+            startupFallbackSecondsLeft--
+            main.postDelayed(this, 1000L)
+        }
+    }
+    /**
+     * 初始化整体卡死时的兜底：按"连续无进展"判定而非固定总时长，
+     * 因为曲库接近 1GB，正常下载可能持续数分钟。
+     */
+    private val startupWatchdog = object : Runnable {
+        override fun run() {
+            if (startupFinished || startupFallbackPending) return
+            if (System.currentTimeMillis() - lastStartupActivityAt > STARTUP_STALL_MS) {
+                RuntimeLog.w(TAG, "曲库初始化连续 ${STARTUP_STALL_MS / 1000}s 无进展，按失败处理")
+                scheduleStartupFallback("曲库初始化无响应")
+                return
+            }
+            main.postDelayed(this, STARTUP_WATCHDOG_INTERVAL_MS)
+        }
+    }
+
     /** 显示分页信息的 TextView  */
     private var pageInfo: TextView? = null
     private var loopOne = false
@@ -308,6 +345,15 @@ class MainActivity : AppCompatActivity() {
     }
     private var originalVocal = false
     private var vocalChannelMode = "自动"
+    /** 车载蓝牙媒体键（下=切歌、上=上一首）总开关，默认开启。 */
+    private var bluetoothMediaKeys = true
+    /** 部分车机把拨杆上下发成 DPAD_DOWN/DPAD_UP，开启后接管这两个方向键。 */
+    private var bluetoothDpadSongSwitch = false
+    /** 随机打乱切歌：开启后每次切歌都重新打乱待唱列表，随机选下一首。 */
+    private var shufflePlayEnabled = false
+    /** 顶栏「打乱」按钮，用于同步显示随机切歌状态。 */
+    private var btnTopShuffle: TextView? = null
+    private var mediaSession: MediaSession? = null
     private var musicVolume = 70
     private var micVolume = 70
     private var tone = 0
@@ -349,6 +395,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        RuntimeLog.i(TAG, "MainActivity onCreate 开始")
+        MediaButtonDispatcher.register(this)
+        intent?.getStringExtra(MediaButtonDispatcher.EXTRA_COMMAND)?.let { cmd ->
+            main.post { onMediaCommand(cmd) }
+        }
         getWindow().getDecorView().setSystemUiVisibility(
             (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                     or View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -360,12 +411,14 @@ class MainActivity : AppCompatActivity() {
         // 使用新的横屏TV布局
         setContentView(R.layout.activity_main)
         if (!hasStoragePermission()) {
+            RuntimeLog.w(TAG, "缺少存储权限，申请权限后等待重新进入")
             requestStorage()
             return
         }
         AppPaths.ensureDirectories()
         store.load()
         loadStateFromStore()
+        setupMediaSession()
         stateDatabase = KtvStateDatabase(applicationContext)
         if (clearDownloadsOnBoot) clearDownloadedFilesOnBoot()
         val restoredState = runCatching {
@@ -411,11 +464,15 @@ class MainActivity : AppCompatActivity() {
         }
         // Keep initialization on the loading state until the external catalog is ready.
         showDatabaseLoading(true, "正在初始化曲库...", null)
+        RuntimeLog.i(TAG, "开始曲库初始化（优先打开本地数据库，失败则远程引导下载）")
+        lastStartupActivityAt = System.currentTimeMillis()
+        main.postDelayed(startupWatchdog, STARTUP_WATCHDOG_INTERVAL_MS)
         io.execute(Runnable {
             var ok = library.muse.open()
             var bootstrapError: Throwable? = null
             if (!ok) {
                 val result = DatabaseBootstrapper.download { value ->
+                    lastStartupActivityAt = System.currentTimeMillis()
                     main.post { showDatabaseLoading(true, "正在下载曲库 ${value}%", value) }
                 }
                 bootstrapError = result.exceptionOrNull()
@@ -432,7 +489,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             main.post(Runnable {
+                main.removeCallbacks(startupWatchdog)
+                lastStartupActivityAt = System.currentTimeMillis()
                 if (ok) {
+                    startupFinished = true
+                    cancelStartupFallback()
+                    RuntimeLog.i(TAG, "曲库初始化成功，歌曲数=$count")
                     refreshLibrary(Runnable {
                         showDatabaseLoading(false, "", null)
                         showHomePage()
@@ -440,7 +502,9 @@ class MainActivity : AppCompatActivity() {
                         if (catalogRefreshPending) refreshCurrentCatalogPage()
                     })
                 } else {
-                    showDatabaseLoading(true, "曲库初始化失败：${bootstrapError?.message.orEmpty()}", null)
+                    val detail = bootstrapError?.message.orEmpty()
+                    RuntimeLog.e(TAG, "曲库初始化失败：$detail", bootstrapError)
+                    scheduleStartupFallback("曲库初始化失败（原因请在 设置 → 运行日志 中导出查看）")
                 }
             })
         })
@@ -450,10 +514,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        MediaButtonDispatcher.unregister(this)
+        runCatching {
+            mediaSession?.let { it.isActive = false; it.release() }
+            mediaSession = null
+        }
         io.shutdownNow()
         main.removeCallbacks(lyricTicker)
         main.removeCallbacks(homeBannerRunnable)
         main.removeCallbacks(publicFullscreenRunnable)
+        main.removeCallbacks(startupFallbackTick)
+        main.removeCallbacks(startupWatchdog)
         stopRecording(false)
         releaseVocalPlayer()
         if (::playbackEngine.isInitialized) playbackEngine.release()
@@ -462,6 +533,56 @@ class MainActivity : AppCompatActivity() {
         stateIo.shutdown()
         runCatching { stateIo.awaitTermination(2, TimeUnit.SECONDS) }
         if (::stateDatabase.isInitialized) stateDatabase.close()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.getStringExtra(MediaButtonDispatcher.EXTRA_COMMAND)?.let(::onMediaCommand)
+    }
+
+    /** 激活媒体会话，让车机 / 蓝牙栈优先把媒体按键派发给本应用。 */
+    private fun setupMediaSession() {
+        if (!bluetoothMediaKeys || mediaSession != null) return
+        runCatching {
+            val session = MediaSession(this, "MaiDongKTV")
+            session.setFlags(
+                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+            )
+            session.setMediaButtonReceiver(MediaButtonDispatcher.mediaButtonPendingIntent(this))
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        mediaButtonIntent.getParcelableExtra(
+                            Intent.EXTRA_KEY_EVENT, KeyEvent::class.java
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                    }
+                    return if (event != null && event.action == KeyEvent.ACTION_DOWN) {
+                        MediaButtonDispatcher.dispatch(this@MainActivity, event.keyCode, "MediaSession")
+                    } else {
+                        super.onMediaButtonEvent(mediaButtonIntent)
+                    }
+                }
+            })
+            session.isActive = true
+            mediaSession = session
+            RuntimeLog.i(TAG, "车载蓝牙媒体会话已激活（下=切歌 / 上=上一首）")
+        }.onFailure { RuntimeLog.w(TAG, "车载蓝牙媒体会话初始化失败: ${it.message}") }
+    }
+
+    /** 车载蓝牙命令最终落到既有的切歌 / 上一首 / 播放暂停逻辑。 */
+    override fun onMediaCommand(command: String) {
+        if (!bluetoothMediaKeys) return
+        main.post {
+            when (command) {
+                MediaButtonDispatcher.CMD_NEXT -> playNext()
+                MediaButtonDispatcher.CMD_PREVIOUS -> playPrevSong()
+                MediaButtonDispatcher.CMD_PLAY_PAUSE -> togglePlay()
+            }
+        }
     }
 
     private fun buildShell() {
@@ -741,8 +862,8 @@ class MainActivity : AppCompatActivity() {
         }), LinearLayout.LayoutParams(0, dp(50), 1f))
         controls.addView(
             button(
-                if (originalVocal) "原唱" else "伴唱",
-                View.OnClickListener { v: View? -> toggleOriginalVocal() }),
+                vocalActionText(),
+                View.OnClickListener { v: View? -> toggleOriginalVocal() }).also { textVocalMode = it },
             LinearLayout.LayoutParams(0, dp(50), 1f)
         )
         controls.addView(
@@ -1221,6 +1342,10 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(dp(110), dp(54))
         )
         actions.addView(
+            button("打乱", View.OnClickListener { v: View? -> shuffleQueueFromUi() }),
+            LinearLayout.LayoutParams(dp(110), dp(54))
+        )
+        actions.addView(
             button(
                 "置顶",
                 View.OnClickListener { v: View? -> moveSelectedQueueToTop() }),
@@ -1526,6 +1651,21 @@ class MainActivity : AppCompatActivity() {
                     OnValueClickListener { v: View?, `val`: Any? ->
                         setVocalChannelMode((`val` as kotlin.String?)!!)
                     })
+                addSettingsItem(
+                    content,
+                    "随机打乱切歌",
+                    if (shufflePlayEnabled) "已开启" else "关闭",
+                    View.OnClickListener { v: View? -> toggleShufflePlay() })
+                addSettingsItem(
+                    content,
+                    "车载蓝牙切歌键",
+                    if (bluetoothMediaKeys) "下切歌/上上一首" else "关闭",
+                    View.OnClickListener { v: View? -> toggleBluetoothMediaKeys() })
+                addSettingsItem(
+                    content,
+                    "蓝牙方向键切歌",
+                    if (bluetoothDpadSongSwitch) "已开启" else "关闭",
+                    View.OnClickListener { v: View? -> toggleBluetoothDpadSongSwitch() })
             }
 
             3 -> {
@@ -1733,9 +1873,7 @@ class MainActivity : AppCompatActivity() {
             playerController!!.setVocalMode(originalVocal)
         }
         // 更新 TV 布局底部控制栏
-        if (textVocalMode != null) {
-            textVocalMode.setText(vocalActionText())
-        }
+        textVocalMode?.setText(vocalActionText())
         updateBottomBar(currentSong, shouldPlay)
     }
 
@@ -1756,7 +1894,7 @@ class MainActivity : AppCompatActivity() {
      * 
      *  * `onPlayPause` → [.togglePlay]
      *  * `onPrev` / `onNext` → [.playPrevSong] / [.playNext]
-     *  * `onVocalSwitch` → 使用 [VocalSwitchHelper] 切换原唱/伴唱声道
+     *  * `onVocalSwitch` → 使用 [com.local.ktv.player.VocalSwitchHelper] 切换原唱/伴唱声道
      *  * `onVolume` → [.showAudioControlDialog]
      *  * `onFullScreen` → [.showFullScreenPlayer]
      * 
@@ -1892,6 +2030,7 @@ class MainActivity : AppCompatActivity() {
             toggleOriginalVocal()
         }.also { (text, icon) -> fullScreenVocalText = text; fullScreenVocalIcon = icon }
         addControl(R.drawable.ott_ic_ctrl_switch_song, "切歌") { playNext() }
+        addControl(R.drawable.ic_random, "打乱") { shuffleQueueFromUi() }
         addControl(
             if (playWhenPrepared) R.drawable.ott_ic_ctrl_pause else R.drawable.ott_ic_ctrl_play,
             if (playWhenPrepared) "暂停" else "播放"
@@ -2134,6 +2273,23 @@ class MainActivity : AppCompatActivity() {
         applyPlaybackMode()
         saveState()
         toast("声道模式：" + vocalChannelMode)
+    }
+
+    private fun toggleBluetoothMediaKeys() {
+        bluetoothMediaKeys = !bluetoothMediaKeys
+        if (bluetoothMediaKeys) setupMediaSession()
+        else mediaSession?.let { it.isActive = false }
+        saveState()
+        toast(if (bluetoothMediaKeys) "车载蓝牙：下切歌 / 上上一首" else "已关闭车载蓝牙媒体键")
+        showSettingsSection(2, false)
+    }
+
+    /** 车机把方向盘拨杆发成 DPAD 上下时开启；开启后这两个方向键不再用于焦点移动。 */
+    private fun toggleBluetoothDpadSongSwitch() {
+        bluetoothDpadSongSwitch = !bluetoothDpadSongSwitch
+        saveState()
+        toast(if (bluetoothDpadSongSwitch) "已开启：向下切歌 / 向上上一首" else "已关闭蓝牙方向键切歌")
+        showSettingsSection(2, false)
     }
 
     /**
@@ -2643,7 +2799,7 @@ class MainActivity : AppCompatActivity() {
                     + "\n/filter 分类/语种筛选"
                     + "\n/search?q=歌名 搜索"
                     + "\n/order?q=歌名 点歌"
-                    + "\n/cmd?a=next|pause|replay 播放控制"), 18, Color.WHITE
+                    + "\n/cmd?a=next|pause|replay|shuffle 播放控制"), 18, Color.WHITE
         )
         box.addView(info, LinearLayout.LayoutParams(dp(560), -2))
         AlertDialog.Builder(this)
@@ -2662,6 +2818,7 @@ class MainActivity : AppCompatActivity() {
                     json.put("ok", true)
                     json.put("current", if (now == null) "" else now.displayTitle())
                     json.put("queueSize", orderQueue.size)
+                    json.put("shufflePlay", shufflePlayEnabled)
                     json.put("historySize", sangHistory.size)
                     json.put("playing", player?.isPlaying == true)
                     json.put("score", scoreSummary())
@@ -2810,6 +2967,7 @@ class MainActivity : AppCompatActivity() {
             override fun command(action: String?, params: Map<String, String>): String {
                 val a = if (action == null) "" else action
                 if ("next" == a) main.post(Runnable { playNext() })
+                else if ("shuffle" == a) main.post(Runnable { shuffleQueueFromUi() })
                 else if ("pause" == a) main.post(Runnable { togglePlay() })
                 else if ("replay" == a) main.post(Runnable { replay() })
                 else if ("vocal" == a) {
@@ -4204,7 +4362,7 @@ class MainActivity : AppCompatActivity() {
         if (playing && playbackModeNotice?.text?.contains("暂停") == true) hidePlaybackNoticeNow()
         if (playerSongTitle != null) playerSongTitle!!.setText(if (song != null) song.title else "未播放")
         if (playerSongSinger != null) playerSongSinger!!.setText(if (song != null) (if (song.singer != null) song.singer else "") else "")
-        if (textVocalMode != null) textVocalMode.setText(vocalActionText())
+        textVocalMode?.setText(vocalActionText())
         if (textPlayPause != null) textPlayPause.setText(if (playing) "暂停" else "播放")
         if (btnTopPause != null) btnTopPause!!.setText(if (playing) "暂停" else "播放")
         if (btnTopVocal != null) btnTopVocal!!.setText(vocalActionText())
@@ -4408,6 +4566,84 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    /**
+     * 打乱已点(待唱)队列。
+     *
+     * @param keepCurrent true 时保留当前正在播放的歌曲在队首，只打乱其后待唱部分；
+     *                    false 时打乱整个队列(切歌时当前歌曲已被移出，用于随机选下一首)。
+     * @return 被打乱的歌曲数；少于 2 首时返回 0 且不改动队列。
+     */
+    private fun shufflePendingQueue(keepCurrent: Boolean): Int {
+        val queue = orderQueue ?: return 0
+        var start = 0
+        if (keepCurrent && currentSong != null) {
+            val index = queue.indexOf(currentSong!!)
+            if (index >= 0) {
+                if (index > 0) {
+                    queue.removeAt(index)
+                    queue.add(0, currentSong!!)
+                }
+                start = 1
+            }
+        }
+        val count = queue.size - start
+        if (count < 2) return 0
+        val original = queue.subList(start, queue.size).toList()
+        val shuffled = original.toMutableList()
+        Collections.shuffle(shuffled)
+        // 洗牌结果与原顺序一致时强制换位，保证"打乱"肉眼可见。
+        if (shuffled.indices.all { shuffled[it] === original[it] }) {
+            if (shuffled.size >= 3) shuffled.add(shuffled.removeAt(0)) else shuffled.reverse()
+        }
+        for (i in 0 until count) queue[start + i] = shuffled[i]
+        return count
+    }
+
+    /** 队列顺序变化后同步已点列表、下一首提示与徽标。 */
+    private fun refreshQueueViews() {
+        renderQueue()
+        if (browseMode == "ordered") {
+            visibleSongs.clear()
+            visibleSongs.addAll(orderQueue.orEmpty())
+            renderSongList()
+            listTitle?.setText("已点歌曲 (" + (orderQueue?.size ?: 0) + ")")
+        }
+        syncPlayerInfo()
+    }
+
+    /** 顶栏/全屏/已点页「打乱」按钮入口：立即随机重排待唱歌曲。 */
+    private fun shuffleQueueFromUi() {
+        val count = shufflePendingQueue(true)
+        if (count < 2) {
+            toast("待唱列表不足 2 首，无需打乱")
+            return
+        }
+        refreshQueueViews()
+        saveState()
+        val tip = "已打乱 $count 首待唱歌曲" + if (shufflePlayEnabled) "（随机切歌已开启）" else ""
+        toast(tip)
+        status?.setText(tip)
+        updateShuffleButton()
+        RuntimeLog.i(TAG, "手动打乱待唱列表: $count 首, 随机切歌=$shufflePlayEnabled")
+    }
+
+    /** 「随机打乱切歌」开关：开启后每次切歌都重新打乱剩余待唱列表，随机选下一首。 */
+    private fun toggleShufflePlay() {
+        shufflePlayEnabled = !shufflePlayEnabled
+        val count = if (shufflePlayEnabled) shufflePendingQueue(true) else 0
+        refreshQueueViews()
+        saveState()
+        updateShuffleButton()
+        toast(if (shufflePlayEnabled) "已开启随机打乱切歌" else "已关闭随机打乱切歌")
+        RuntimeLog.i(TAG, "随机打乱切歌=${if (shufflePlayEnabled) "开启" else "关闭"}, 立即打乱 $count 首")
+        showSettingsSection(2, false)
+    }
+
+    /** 顶栏按钮文字区分一次性打乱与持续随机模式。 */
+    private fun updateShuffleButton() {
+        btnTopShuffle?.text = if (shufflePlayEnabled) "随机·开" else "打乱"
+    }
+
     private fun playNext(fromCompletion: Boolean = false) {
         if (publicPlaybackActive) {
             publicPlaybackActive = false
@@ -4441,6 +4677,16 @@ class MainActivity : AppCompatActivity() {
             sangHistory.add(0, currentSong!!)
             recordScore(currentSong)
             orderQueue.remove(currentSong!!)
+        }
+        // 随机打乱切歌：当前歌曲已移出队列，剩余待唱歌曲重新洗牌后取队首播放。
+        if (shufflePlayEnabled) {
+            val shuffled = shufflePendingQueue(false)
+            if (shuffled >= 2) {
+                RuntimeLog.i(
+                    TAG,
+                    "随机打乱切歌: 剩余 $shuffled 首，下一首=${orderQueue?.firstOrNull()?.title.orEmpty()}"
+                )
+            }
         }
         saveState()
         renderQueue()
@@ -4533,15 +4779,15 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 基于 songs.accomp 字段自动切换原唱/伴奏声道。
-     * 
-     * 
+     *
+     *
      * accomp=1:左声道=伴奏,右声道=原唱
      * accomp=2:左声道=原唱,右声道=伴奏
-     * 
-     * 
+     *
+     *
      * 当 originalVocal=true 时,播放原唱声道,静音伴奏声道;
      * 当 originalVocal=false 时,播放伴奏声道,静音原唱声道。
-     * 
+     *
      * @return true 表示成功应用声道切换
      */
     private fun applyChannelByAccomp(): Boolean {
@@ -4555,7 +4801,7 @@ class MainActivity : AppCompatActivity() {
                 if (originalVocal) IjkMediaPlayer.AUDIO_CHANNEL_LEFT else IjkMediaPlayer.AUDIO_CHANNEL_RIGHT
             }
             videoPlayer.selectAudioChannel(channel, volume)
-            status!!.setText((if (originalVocal) "原唱" else "伴唱") + "(声道" + currentSong!!.accomp + ")")
+            status?.setText((if (originalVocal) "原唱" else "伴唱") + "(声道" + currentSong!!.accomp + ")")
             return true
         } catch (e: Exception) {
             return false
@@ -5248,9 +5494,8 @@ class MainActivity : AppCompatActivity() {
 
     /** 当前播放歌手  */
     private var playerSongSinger: TextView? = null
-    /** 原唱/伴唱切换按钮  */
-    /** 原唱/伴唱文本  */
-    private val textVocalMode: TextView? = null
+    /** 原唱/伴唱切换按钮（文字表示点击后要切换到的模式） */
+    private var textVocalMode: TextView? = null
     private var breadcrumbCurrent: TextView? = null
 
     /** 播放/暂停文本  */
@@ -5536,12 +5781,14 @@ class MainActivity : AppCompatActivity() {
         textTopOrderBadge = findViewById<TextView?>(R.id.text_top_order_badge)
         btnTopVocal = findViewById<TextView?>(R.id.btn_top_vocal)
         btnTopNext = findViewById<TextView?>(R.id.btn_top_next)
+        btnTopShuffle = findViewById<TextView?>(R.id.btn_top_shuffle)
         btnTopPause = findViewById<TextView?>(R.id.btn_top_pause)
         btnTopReplay = findViewById<TextView?>(R.id.btn_top_replay)
         btnTopTone = findViewById<TextView?>(R.id.btn_top_tone)
         setTopControlIcon(textTopOrderLabel, R.drawable.ott_ic_ctrl_orderlist)
         setTopControlIcon(btnTopVocal, R.drawable.ott_ic_ctrl_music_accomp)
         setTopControlIcon(btnTopNext, R.drawable.ott_ic_ctrl_switch_song)
+        setTopControlIcon(btnTopShuffle, R.drawable.ic_random)
         setTopControlIcon(btnTopPause, R.drawable.ott_ic_ctrl_pause)
         setTopControlIcon(btnTopReplay, R.drawable.ott_ic_ctrl_replay)
         setTopControlIcon(btnTopTone, R.drawable.ott_ic_ctrl_volume)
@@ -5580,6 +5827,8 @@ class MainActivity : AppCompatActivity() {
         if (btnTopOrder != null) btnTopOrder!!.setOnClickListener(View.OnClickListener { v: View? -> showOrderListPage() })
         if (btnTopVocal != null) btnTopVocal!!.setOnClickListener(View.OnClickListener { v: View? -> toggleOriginalVocal() })
         if (btnTopNext != null) btnTopNext!!.setOnClickListener(View.OnClickListener { v: View? -> playNext() })
+        if (btnTopShuffle != null) btnTopShuffle!!.setOnClickListener(View.OnClickListener { v: View? -> shuffleQueueFromUi() })
+        updateShuffleButton()
         if (btnTopPause != null) btnTopPause!!.setOnClickListener(View.OnClickListener { v: View? -> togglePlay() })
         if (btnTopReplay != null) btnTopReplay!!.setOnClickListener(View.OnClickListener { v: View? -> replay() })
         if (btnTopTone != null) btnTopTone!!.setOnClickListener(View.OnClickListener { v: View? -> showAudioControlDialog() })
@@ -6022,7 +6271,9 @@ class MainActivity : AppCompatActivity() {
         if (textCurrentSongTip != null) {
             val cur =
                 "当前: " + title + (if (singer == null || singer.isEmpty()) "" else " - " + singer)
-            val nxt = if (orderQueue!!.size >= 2)
+            val nxt = if (shufflePlayEnabled && orderQueue!!.size >= 2)
+                "随机"
+            else if (orderQueue!!.size >= 2)
                 orderQueue.get(1).title + (if (orderQueue.get(1).singer == null || orderQueue.get(
                         1
                     ).singer!!.isEmpty()
@@ -6049,7 +6300,7 @@ class MainActivity : AppCompatActivity() {
             else -> orderQueue?.firstOrNull { currentSong?.equals(it) != true }
         }?.let { song -> song.title.orEmpty() + song.singer?.takeIf { it.isNotBlank() }?.let { " - $it" }.orEmpty() }
             ?: "无"
-        return "当前：$current    下一首：$next"
+        return "当前：$current    下一首：${if (shufflePlayEnabled) "随机" else next}"
     }
 
     /** 顶栏搜索按钮 - 跳到搜索页  */
@@ -7178,6 +7429,7 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(R.drawable.ott_ic_data_setting, "数据设置", "数据库、歌曲下载、歌曲文件相关设置") { showSettingsSection(1) },
             SettingsEntry(R.drawable.ott_ic_play, "播放设置", "播放器、视频窗口相关设置") { showSettingsSection(2) },
             SettingsEntry(R.drawable.ott_ic_sound, "声音设置") { showSoundSettingsDialog() },
+            SettingsEntry(R.drawable.ott_ic_info, "运行日志", "导出运行时日志到 MaidongKTV/logs", "导出") { dumpRuntimeLogs() },
             SettingsEntry(R.drawable.ott_ic_about_us, "关于", actionText = "查看") { showAboutDialog() },
         )
         activeSettingsEntries = entries
@@ -7212,8 +7464,9 @@ class MainActivity : AppCompatActivity() {
             )
             1 -> listOf(
                 SettingsEntry(R.drawable.ott_ic_data_upgrade, "曲库", "数据库 ${library.muse.songCount()} 首  本地已下载 ${countDownloadedFiles()} 首", "更新") {
-                    io.execute { library.muse.close(); library.muse.open(); main.post { showSettingsSection(1, false) } }
+                    confirmDatabaseUpdate()
                 },
+                SettingsEntry(R.drawable.ott_ic_ethernet_setting, "曲库下载地址", "自定义清单源，留空自动尝试内置镜像", "设置") { showDatabaseManifestDialog() },
                 SettingsEntry(R.drawable.ott_ic_data_setting, "U盘加歌", "扫描U盘内按规定命名的歌曲文件，并添加到曲库中", "立即加歌") { toast("未检测到U盘") },
                 SettingsEntry(R.drawable.ott_ic_setting_storage_space, "预留存储空间", "当前 ${String.format(Locale.ROOT, "%.1f", reserveStorageGb)} GB") { showReserveStorageDialog() },
                 SettingsEntry(R.drawable.ott_ic_data_reset, "自动删歌", "当剩余存储空间低于预留空间时，自动删除冷门歌曲", action = { autoDeleteSongs = !autoDeleteSongs; saveState() }, checked = autoDeleteSongs),
@@ -7221,6 +7474,7 @@ class MainActivity : AppCompatActivity() {
                 SettingsEntry(R.drawable.ott_ic_setting_storage_space, "硬盘读写权限") { toast(storageStatusText()) },
             )
             2 -> listOf(
+                SettingsEntry(R.drawable.ic_random, "随机打乱切歌", "开启后每次切歌自动打乱待唱列表，随机选下一首", action = { toggleShufflePlay() }, checked = shufflePlayEnabled),
                 SettingsEntry(R.drawable.ott_ic_pub_play, "公播") { showPubPlayDialog() },
                 SettingsEntry(R.drawable.ott_ic_download_setting, "开机清空下载列表", "开机时删除本地已下载歌曲并清理数据库状态", action = { clearDownloadsOnBoot = !clearDownloadsOnBoot; saveState() }, checked = clearDownloadsOnBoot),
                 SettingsEntry(R.drawable.ott_ic_tv_display_mode, "自动全屏", "设置多久未操作后自动进入全屏", "设置间隔") { showAutoFullscreenDialog() },
@@ -7338,17 +7592,29 @@ class MainActivity : AppCompatActivity() {
     private fun confirmResetDatabase() {
         AlertDialog.Builder(this)
             .setTitle("重置数据库")
-            .setMessage("将删除本地曲库数据库，然后从 Gitee 重新下载。不会保留备份，是否继续？")
+            .setMessage("将删除本地曲库数据库，然后从可用曲库源重新下载。不会保留备份，是否继续？")
             .setNegativeButton("取消", null)
-            .setPositiveButton("确认") { _, _ -> resetDatabaseFromGitee() }
+            .setPositiveButton("确认") { _, _ -> bootstrapDatabase(true) }
             .create().showForTv()
     }
 
-    private fun resetDatabaseFromGitee() {
-        showDatabaseLoading(true, "正在重置数据库...", null)
+    private fun confirmDatabaseUpdate() {
+        AlertDialog.Builder(this)
+            .setTitle("更新曲库")
+            .setMessage("将从自定义源或内置镜像重新下载曲库数据库（约 900MB），建议在稳定网络下进行。是否继续？")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确认") { _, _ -> bootstrapDatabase(false) }
+            .create().showForTv()
+    }
+
+    /** 手动触发曲库引导下载：自动多源回退，成功后重新打开数据库。 */
+    private fun bootstrapDatabase(deleteExisting: Boolean) {
+        val label = if (deleteExisting) "重置" else "更新"
+        showDatabaseLoading(true, "正在${label}曲库...", null)
+        RuntimeLog.i(TAG, "手动触发曲库$label，源列表：${DatabaseBootstrapper.manifestCandidates().joinToString(" | ")}")
         io.execute {
             library.muse.close()
-            library.muse.dbFile()?.let { runCatching { it.delete() } }
+            if (deleteExisting) library.muse.dbFile()?.let { runCatching { it.delete() } }
             val result = DatabaseBootstrapper.download { progressValue ->
                 main.post { showDatabaseLoading(true, "正在下载曲库 ${progressValue}%", progressValue) }
             }
@@ -7356,13 +7622,44 @@ class MainActivity : AppCompatActivity() {
             main.post {
                 if (opened) {
                     showDatabaseLoading(false, "", null)
-                    toast("数据库重置完成")
+                    toast("曲库${label}完成，共 ${library.muse.songCount()} 首")
                     showSettingsSection(1, false)
                 } else {
-                    showDatabaseLoading(true, "数据库重置失败：${result.exceptionOrNull()?.message.orEmpty()}", null)
+                    val reason = result.exceptionOrNull()?.message.orEmpty()
+                    RuntimeLog.e(TAG, "曲库${label}失败: $reason")
+                    showDatabaseLoading(true, "曲库${label}失败（原因请在 设置 → 运行日志 中导出查看）", null)
+                    main.postDelayed({
+                        showDatabaseLoading(false, "", null)
+                        showSettingsSection(1, false)
+                    }, 8000L)
                 }
             }
         }
+    }
+
+    /** 自定义曲库清单源；留空时依次使用内置 Gitee 与 GitHub 镜像。 */
+    private fun showDatabaseManifestDialog() {
+        val input = EditText(this)
+        input.setSingleLine(true)
+        input.setHint("https://你的服务器/database/manifest.json")
+        input.setText(DatabaseBootstrapper.customManifestUrl(this))
+        AlertDialog.Builder(this)
+            .setTitle("曲库下载地址")
+            .setMessage("填写自定义 manifest.json 地址，分片需与清单同目录；留空则自动尝试内置 Gitee、GitHub 镜像源。")
+            .setView(input)
+            .setPositiveButton("保存") { _, _ ->
+                val url = input.getText().toString()
+                DatabaseBootstrapper.setCustomManifestUrl(this, url)
+                toast(if (url.isBlank()) "已恢复内置曲库源" else "已保存自定义曲库源")
+                showSettingsSection(1, false)
+            }
+            .setNeutralButton("恢复默认") { _, _ ->
+                DatabaseBootstrapper.setCustomManifestUrl(this, "")
+                toast("已恢复内置曲库源")
+                showSettingsSection(1, false)
+            }
+            .setNegativeButton("取消", null)
+            .create().showForTv()
     }
 
     private fun showDatabaseLoading(show: Boolean, message: String, progressValue: Int?) {
@@ -7370,6 +7667,8 @@ class MainActivity : AppCompatActivity() {
             databaseLoadingOverlay?.visibility = View.GONE
             return
         }
+        // 已进入"失败倒计时"阶段时，后台残留的下载进度回调不再覆盖倒计时提示
+        if (startupFallbackPending && message.startsWith("正在下载曲库")) return
         if (databaseLoadingOverlay == null) {
             val root = findViewById<FrameLayout>(R.id.layout_root)
             val overlay = FrameLayout(this).apply {
@@ -7412,6 +7711,43 @@ class MainActivity : AppCompatActivity() {
             progress = progressValue ?: 0
         }
         databaseLoadingOverlay?.bringToFront()
+    }
+
+    /**
+     * 初始化失败或超时后不再停留在加载遮罩：显示倒计时提示，
+     * 倒计时结束（或用户按确认/返回键）后进入首页，仍可使用设置、播放等功能。
+     */
+    private fun scheduleStartupFallback(message: String) {
+        startupFailureMessage = message
+        if (startupFallbackPending) return
+        startupFallbackPending = true
+        startupFallbackSecondsLeft = STARTUP_FALLBACK_SECONDS
+        RuntimeLog.w(TAG, "$message；${STARTUP_FALLBACK_SECONDS}s 后自动进入首页")
+        databaseLoadingOverlay?.apply {
+            isFocusable = true
+            isFocusableInTouchMode = false
+            setOnClickListener { enterHomeAfterStartupFailure("用户点击跳过") }
+            requestFocus()
+        }
+        main.removeCallbacks(startupFallbackTick)
+        main.post(startupFallbackTick)
+    }
+
+    private fun cancelStartupFallback() {
+        if (!startupFallbackPending) return
+        startupFallbackPending = false
+        main.removeCallbacks(startupFallbackTick)
+        databaseLoadingOverlay?.setOnClickListener(null)
+    }
+
+    private fun enterHomeAfterStartupFailure(reason: String) {
+        if (!startupFallbackPending) return
+        cancelStartupFallback()
+        main.removeCallbacks(startupWatchdog)
+        showDatabaseLoading(false, "", null)
+        RuntimeLog.i(TAG, "进入首页（$reason），曲库未就绪")
+        showHomePage()
+        toast("曲库未就绪，已进入首页；可在 设置 → 数据设置 → 曲库 更新")
     }
 
     // ===== 设置子功能 (新Tab版) =====
@@ -7763,6 +8099,77 @@ class MainActivity : AppCompatActivity() {
                     "版本：" + BuildConfig.VERSION_NAME
             )
             .setPositiveButton("确定", null).create().showForTv(DialogInterface.BUTTON_POSITIVE)
+    }
+
+    /** 设置 → 运行日志：导出应用状态快照 + 内存日志 + logcat 到 MaidongKTV/logs。 */
+    private fun dumpRuntimeLogs() {
+        val snapshot = runtimeSnapshot()
+        RuntimeLog.i(TAG, "用户触发运行日志导出")
+        toast("正在导出运行日志...")
+        io.execute {
+            val result = runCatching { RuntimeLog.dump(applicationContext, snapshot) }
+            main.post {
+                result.onSuccess { showRuntimeLogExportedDialog(it) }
+                    .onFailure { error ->
+                        RuntimeLog.e(TAG, "运行日志导出失败", error)
+                        AlertDialog.Builder(this)
+                            .setTitle("运行日志导出失败")
+                            .setMessage(error.message.orEmpty())
+                            .setPositiveButton("确定", null)
+                            .create().showForTv(DialogInterface.BUTTON_POSITIVE)
+                    }
+            }
+        }
+    }
+
+    /** 采集当前运行态，逐项容错，避免曲库未就绪时 dump 失败。 */
+    private fun runtimeSnapshot(): String = buildString {
+        fun safe(name: String, value: () -> Any?) {
+            appendLine("$name=${runCatching { value() }.getOrElse { "读取失败: ${it.message}" }}")
+        }
+        safe("当前页面") { currentPage }
+        safe("曲库状态") { "打开=${library.muse.isAvailable()} 歌曲数=${library.muse.songCount()}" }
+        safe("已点队列") { orderQueue?.size }
+        safe("列表打乱") { "随机切歌=$shufflePlayEnabled " +
+            "下首=${if (shufflePlayEnabled) "随机" else (orderQueue?.getOrNull(1)?.title ?: "无")}" }
+        safe("下载任务") { downloads.size }
+        safe("当前歌曲") { currentSong?.title ?: "无" }
+        safe("原伴唱") { "当前=${if (originalVocal) "原唱" else "伴唱"} 声道模式=$vocalChannelMode " +
+            "曲库accomp=${currentSong?.accomp ?: -1} 音乐音量=$musicVolume%" }
+        safe("车载蓝牙") { "媒体键=$bluetoothMediaKeys 方向键切歌=$bluetoothDpadSongSwitch " +
+            "媒体会话激活=${mediaSession?.isActive == true}" }
+        safe("网络") { networkStatusText() }
+        safe("存储") { storageStatusText() }
+        safe("曲库源") { prefs()?.getString(KEY_CATALOG_URL, "未设置") }
+        safe("曲库清单源") { DatabaseBootstrapper.manifestCandidates().joinToString(" | ") }
+        safe("公播") { "开关=$pubPlayEnabled 激活=$publicPlaybackActive" }
+        safe("播放设置") { "自动全屏=${autoFullscreenSeconds}s 音画同步=${audioDelayMs}ms 屏幕=$screenMode" }
+        safe("数据设置") { "预留空间=${reserveStorageGb}GB 自动删歌=$autoDeleteSongs 开机清空下载=$clearDownloadsOnBoot" }
+    }
+
+    private fun showRuntimeLogExportedDialog(file: File) {
+        val uri = runCatching {
+            FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        }.getOrNull()
+        val builder = AlertDialog.Builder(this)
+            .setTitle("运行日志已导出")
+            .setMessage(
+                "${file.absolutePath}\n大小：${formatSize(file.length())}\n\n" +
+                    "可插入 U 盘拷贝 logs 目录，或选择分享发送。"
+            )
+            .setPositiveButton("确定", null)
+        if (uri != null) {
+            builder.setNeutralButton("分享") { _, _ ->
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching { startActivity(Intent.createChooser(send, "分享运行日志")) }
+                    .onFailure { toast("分享失败：${it.message}") }
+            }
+        }
+        builder.create().showForTv(DialogInterface.BUTTON_POSITIVE)
     }
 
     private fun applyScreenMode() {
@@ -8497,6 +8904,9 @@ class MainActivity : AppCompatActivity() {
         store.autoNext = autoNext
         store.originalVocal = originalVocal
         store.vocalChannelMode = vocalChannelMode
+        store.bluetoothMediaKeys = bluetoothMediaKeys
+        store.bluetoothDpadSongSwitch = bluetoothDpadSongSwitch
+        store.shufflePlayEnabled = shufflePlayEnabled
         store.musicVolume = musicVolume
         store.micVolume = micVolume
         store.tone = tone
@@ -8565,6 +8975,9 @@ class MainActivity : AppCompatActivity() {
         autoNext = store.autoNext
         originalVocal = store.originalVocal
         vocalChannelMode = store.vocalChannelMode
+        bluetoothMediaKeys = store.bluetoothMediaKeys
+        bluetoothDpadSongSwitch = store.bluetoothDpadSongSwitch
+        shufflePlayEnabled = store.shufflePlayEnabled
         musicVolume = store.musicVolume
         micVolume = store.micVolume
         tone = store.tone
@@ -8642,6 +9055,32 @@ class MainActivity : AppCompatActivity() {
         if (event.getAction() != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
         focusRestoreSerial++
         val code = event.getKeyCode()
+        if (code != KeyEvent.KEYCODE_DPAD_UP && code != KeyEvent.KEYCODE_DPAD_DOWN &&
+            code != KeyEvent.KEYCODE_DPAD_LEFT && code != KeyEvent.KEYCODE_DPAD_RIGHT &&
+            code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER &&
+            code != KeyEvent.KEYCODE_BACK && code != KeyEvent.KEYCODE_SPACE
+        ) {
+            RuntimeLog.i(TAG, "收到按键 keyCode=$code device=${event.deviceId} source=${event.source}")
+        }
+        // 车载蓝牙 / 方向盘拨杆：下=切歌(下一首)，上=上一首。
+        if (bluetoothMediaKeys && MediaButtonDispatcher.commandOf(code) != null) {
+            return MediaButtonDispatcher.dispatch(this, code, "dispatchKeyEvent")
+        }
+        if (bluetoothDpadSongSwitch &&
+            (code == KeyEvent.KEYCODE_DPAD_DOWN || code == KeyEvent.KEYCODE_DPAD_UP)
+        ) {
+            val mapped = if (code == KeyEvent.KEYCODE_DPAD_DOWN)
+                KeyEvent.KEYCODE_MEDIA_NEXT else KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            return MediaButtonDispatcher.dispatch(this, mapped, "蓝牙方向键(下=切歌,上=上一首)")
+        }
+        // 初始化失败后的倒计时遮罩：任意确认键/返回键可立即进入首页
+        if (startupFallbackPending &&
+            (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER ||
+                code == KeyEvent.KEYCODE_NUMPAD_ENTER || code == KeyEvent.KEYCODE_BACK)
+        ) {
+            enterHomeAfterStartupFailure("用户按键跳过")
+            return true
+        }
         if (isFullScreen) {
             val center = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER ||
                 code == KeyEvent.KEYCODE_NUMPAD_ENTER
@@ -8665,12 +9104,8 @@ class MainActivity : AppCompatActivity() {
                 main.postDelayed(hideFullScreenChromeRunnable, 5000L)
             }
         }
-        if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_SPACE) {
+        if (code == KeyEvent.KEYCODE_SPACE) {
             togglePlay()
-            return true
-        }
-        if (code == KeyEvent.KEYCODE_MEDIA_NEXT) {
-            playNext()
             return true
         }
         if (code == KeyEvent.KEYCODE_BACK) {
@@ -9044,6 +9479,12 @@ class MainActivity : AppCompatActivity() {
         private val DIVIDER = Color.argb(80, 241, 241, 241)
         private const val PREFS = "ktv"
         private const val KEY_CATALOG_URL = "catalog_url"
+
+        /** 初始化失败后自动进入首页的倒计时秒数。 */
+        private const val STARTUP_FALLBACK_SECONDS = 10
+        /** 连续无下载进展视为卡死的阈值（毫秒），避免大体积曲库下载被误判。 */
+        private const val STARTUP_STALL_MS = 180_000L
+        private const val STARTUP_WATCHDOG_INTERVAL_MS = 30_000L
 
         private const val TAG = "MainActivity"
     }
