@@ -11,6 +11,8 @@ android {
         applicationId "com.local.ktv"
         minSdk 21
         targetSdk 25
+        // 版本规则：三段式 x.y.z，前两位 x.y 为正式 release 版本，第三位 z 为本地 debug 版本序号。
+        // 正式 release 固定 z=0（1.1 -> 1.1.0，tag v1.1）；本地 debug 递增 z（1.1.1、1.1.2 ...），不发布 Release。
         versionCode 2
         versionName "1.1.0"
         def manifestUrl = project.findProperty("GITEE_DATABASE_MANIFEST_URL") ?: ""
